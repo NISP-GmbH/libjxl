@@ -438,6 +438,19 @@ typedef enum {
    */
   JXL_ENC_FRAME_SETTING_JPEG_RECON_LFS = 42,
 
+  /** Declares that the frame input source given to
+   * @ref JxlEncoderAddChunkedFrame can be read more than once at no extra
+   * cost (for example, an image held in memory that the source converts on
+   * request). The encoder may then read any part of the image during its
+   * analysis and makes the same decisions as for a frame given as one buffer:
+   * the codestream equals the one @ref JxlEncoderAddImageFrame produces from
+   * the same pixels. Without it, a chunked source is read as a stream and some
+   * analysis is limited to part of the image (for example, the fastest
+   * lossless mode samples only its center group and does not try a palette).
+   * 0 = disabled (default), 1 = enabled.
+   */
+  JXL_ENC_FRAME_SETTING_CHUNKED_INPUT_RANDOM_ACCESS = 43,
+
   /** Enum value not to be used as an option. This value is added to force the
    * C compiler to have the enum to take a known size.
    */

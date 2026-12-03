@@ -1865,6 +1865,7 @@ JxlEncoderStatus JxlEncoderFrameSettingsSetOption(
     case JXL_ENC_FRAME_SETTING_JPEG_KEEP_EXIF:
     case JXL_ENC_FRAME_SETTING_JPEG_KEEP_XMP:
     case JXL_ENC_FRAME_SETTING_JPEG_KEEP_JUMBF:
+    case JXL_ENC_FRAME_SETTING_CHUNKED_INPUT_RANDOM_ACCESS:
       if (value < -1 || value > 1) {
         return JXL_API_ERROR(
             frame_settings->enc, JXL_ENC_ERR_API_USAGE,
@@ -2109,6 +2110,10 @@ JxlEncoderStatus JxlEncoderFrameSettingsSetOption(
       frame_settings->values.cparams.use_full_image_heuristics =
           default_to_false(value);
       break;
+    case JXL_ENC_FRAME_SETTING_CHUNKED_INPUT_RANDOM_ACCESS:
+      frame_settings->values.cparams.chunked_input_random_access =
+          default_to_false(value);
+      break;
     case JXL_ENC_FRAME_SETTING_DISABLE_PERCEPTUAL_HEURISTICS:
       if (value < 0 || value > 1) {
         return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_NOT_SUPPORTED,
@@ -2238,6 +2243,7 @@ JxlEncoderStatus JxlEncoderFrameSettingsSetFloatOption(
     case JXL_ENC_FRAME_SETTING_JPEG_KEEP_JUMBF:
     case JXL_ENC_FRAME_SETTING_USE_FULL_IMAGE_HEURISTICS:
     case JXL_ENC_FRAME_SETTING_STRIP_ALPHA:
+    case JXL_ENC_FRAME_SETTING_CHUNKED_INPUT_RANDOM_ACCESS:
       return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_NOT_SUPPORTED,
                            "Int option, try setting it with "
                            "JxlEncoderFrameSettingsSetOption");
@@ -2670,7 +2676,9 @@ JxlEncoderStatus JxlEncoderAddImageFrameInternal(
         (pixel_format.endianness == JXL_NATIVE_ENDIAN && !IsLittleEndian());
 
     RunnerTicket ticket{frame_settings->enc->thread_pool.get()};
-    JXL_BOOL oneshot = TO_JXL_BOOL(!frame_data.StreamingInput());
+    JXL_BOOL oneshot =
+        TO_JXL_BOOL(!frame_data.StreamingInput() ||
+                    frame_settings->values.cparams.chunked_input_random_access);
     auto* frame_state = JxlFastLosslessPrepareFrame(
         frame_data.GetInputSource(), xsize, ysize, num_channels,
         frame_settings->enc->metadata.m.bit_depth.bits_per_sample, big_endian,

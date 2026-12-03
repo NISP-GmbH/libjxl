@@ -3811,20 +3811,21 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
     size_t ys = std::min<size_t>(height - y0, 256);
     for (size_t x0 = 0; x0 < width && !collided; x0 += 256) {
       size_t xs = std::min<size_t>(width - x0, 256);
-      size_t stride;
-      // TODO(szabadka): Add RAII wrapper around this.
-      const void* buffer = input.get_color_channel_data_at(input.opaque, x0, y0,
-                                                           xs, ys, &stride);
-      if (buffer == nullptr) return nullptr;
-      auto rgba = reinterpret_cast<const unsigned char*>(buffer);
+      // Row by row: the search usually stops after a few rows, so a source
+      // that converts its pixels on request converts only those.
       for (size_t y = 0; y < ys && !collided; y++) {
-        const unsigned char* r = rgba + stride * y;
+        size_t stride;
+        // TODO(szabadka): Add RAII wrapper around this.
+        const void* buffer = input.get_color_channel_data_at(
+            input.opaque, x0, y0 + y, xs, 1, &stride);
+        if (buffer == nullptr) return nullptr;
+        auto r = reinterpret_cast<const unsigned char*>(buffer);
         if (nb_chans == 1) collided = detect_palette<1>(r, xs, palette);
         if (nb_chans == 2) collided = detect_palette<2>(r, xs, palette);
         if (nb_chans == 3) collided = detect_palette<3>(r, xs, palette);
         if (nb_chans == 4) collided = detect_palette<4>(r, xs, palette);
+        input.release_buffer(input.opaque, buffer);
       }
-      input.release_buffer(input.opaque, buffer);
     }
   }
   int nb_entries = 0;
@@ -3897,13 +3898,6 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
     size_t x0 = xg * 256;
     size_t ys = std::min<size_t>(height - y0, 256);
     size_t xs = std::min<size_t>(width - x0, 256);
-    size_t stride;
-    const void* buffer =
-        input.get_color_channel_data_at(input.opaque, x0, y0, xs, ys, &stride);
-    if (buffer == nullptr) {
-      return false;
-    }
-    auto rgba = reinterpret_cast<const unsigned char*>(buffer);
     int y_begin_group =
         std::max<ptrdiff_t>(
             0, static_cast<ptrdiff_t>(ys) - static_cast<ptrdiff_t>(num_rows)) /
@@ -3911,7 +3905,15 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
     int y_count =
         std::max<int>(0, std::min<int>(num_rows, ys - y_begin_group - 1));
     int x_max = xs / kChunkSize * kChunkSize;
-    CollectSamples(rgba, 0, y_begin_group, x_max, stride, y_count, raw_counts,
+    // Only the rows sampled (and the one above them) are read.
+    size_t stride;
+    const void* buffer = input.get_color_channel_data_at(
+        input.opaque, x0, y0 + y_begin_group, xs, y_count + 1, &stride);
+    if (buffer == nullptr) {
+      return false;
+    }
+    auto rgba = reinterpret_cast<const unsigned char*>(buffer);
+    CollectSamples(rgba, 0, 0, x_max, stride, y_count, raw_counts,
                    lz77_counts, onegroup, !collided, bitdepth, nb_chans,
                    big_endian, lookup.data());
     input.release_buffer(input.opaque, buffer);

@@ -176,6 +176,8 @@ struct CompressParams {
   int output_mode = 0;
   // See JXL_ENC_FRAME_SETTING_USE_FULL_IMAGE_HEURISTICS option value.
   bool use_full_image_heuristics = true;
+  // See JXL_ENC_FRAME_SETTING_CHUNKED_INPUT_RANDOM_ACCESS option value.
+  bool chunked_input_random_access = false;
 
   std::vector<float> manual_noise;
   std::vector<float> manual_xyb_factors;
