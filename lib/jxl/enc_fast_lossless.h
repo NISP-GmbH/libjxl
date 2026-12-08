@@ -63,9 +63,12 @@ struct JxlFastLosslessFrameState;
 
 // Returned JxlFastLosslessFrameState must be freed by calling
 // JxlFastLosslessFreeFrameState.
+// The runner (`nullptr`: sequential) may search a one-channel picture's
+// palette in parallel.
 JxlFastLosslessFrameState* JxlFastLosslessPrepareFrame(
     JxlChunkedFrameInputSource input, size_t width, size_t height,
-    size_t nb_chans, size_t bitdepth, bool big_endian, int effort, int oneshot);
+    size_t nb_chans, size_t bitdepth, bool big_endian, int effort, int oneshot,
+    void* runner_opaque, FJxlParallelRunner runner);
 
 #if !FJXL_STANDALONE
 class JxlEncoderOutputProcessorWrapper;

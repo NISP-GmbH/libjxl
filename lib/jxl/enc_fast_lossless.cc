@@ -3562,6 +3562,20 @@ inline uint32_t pixel_hash(uint32_t p) {
   return (p * kHashMultiplier) >> (32 - kHashExp);
 }
 
+// Whether every 8-bit sample value has a slot of its own and none but 0 has
+// slot 0: then a one-channel palette search cannot collide (worked out once).
+inline bool OneChannelHashIsInjective() {
+  static const bool injective = [] {
+    std::vector<uint8_t> used(kHashSize);
+    used[pixel_hash(0)] = 1;
+    for (uint32_t v = 1; v < 256; v++) {
+      if (used[pixel_hash(v)]++) return false;
+    }
+    return true;
+  }();
+  return injective;
+}
+
 template <size_t nb_chans>
 void FillRowPalette(const unsigned char* inrow, size_t xs,
                     const int16_t* lookup, int16_t* out) {
@@ -3765,9 +3779,26 @@ bool detect_palette(const unsigned char* r, size_t width,
                     std::vector<uint32_t>& palette) {
   size_t x = 0;
   bool collided = false;
+  if (nb_chans == 1 && OneChannelHashIsInjective()) {
+    // Every value has its own slot, so nothing collides and the table ends
+    // holding the set of values seen, whatever their order: the loop below
+    // without its collision test.
+    uint32_t* pal = palette.data();
+    for (; x < width; x++) {
+      const uint32_t v = r[x];
+      pal[pixel_hash(v)] = v;
+    }
+    return false;
+  }
   // this is just an unrolling of the next loop
   size_t look_ahead = 7 + ((nb_chans == 1) ? 3 : ((nb_chans < 4) ? 1 : 0));
   for (; x + look_ahead < width; x += 8) {
+    // Eight pixels each equal to the one before them change nothing: that
+    // pixel was inserted (or found colliding) last, with nothing in between.
+    if (x > 0 && memcmp(r + x * nb_chans, r + (x - 1) * nb_chans,
+                        8 * nb_chans) == 0) {
+      continue;
+    }
     uint32_t p[8] = {}, index[8];
     for (int i = 0; i < 8; i++) {
       for (int j = 0; j < 4; ++j) {
@@ -3797,7 +3828,9 @@ template <typename BitDepth>
 JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
                                      size_t width, size_t height,
                                      BitDepth bitdepth, size_t nb_chans,
-                                     bool big_endian, int effort, int oneshot) {
+                                     bool big_endian, int effort, int oneshot,
+                                     void* runner_opaque,
+                                     FJxlParallelRunner runner) {
   assert(width != 0);
   assert(height != 0);
 
@@ -3807,7 +3840,52 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   lookup[0] = 0;
   int pcolors = 0;
   bool collided = effort < 2 || bitdepth.bitdepth != 8 || !oneshot;
-  for (size_t y0 = 0; y0 < height && !collided; y0 += 256) {
+  bool searched = false;
+  if (!collided && nb_chans == 1 && runner && OneChannelHashIsInjective()) {
+    // One channel: the search below ends with the set of values the picture
+    // has in its slots and never collides, so the groups are searched at once,
+    // each for the values it has, and the sets joined.
+    size_t ngx = (width + 255) / 256;
+    size_t ng = ngx * ((height + 255) / 256);
+    std::vector<std::array<uint64_t, 4>> seen(ng);
+    std::atomic<uint32_t> failed{0};
+    auto search = [&](size_t g) {
+      size_t x0 = g % ngx * 256;
+      size_t y0 = g / ngx * 256;
+      size_t xs = std::min<size_t>(width - x0, 256);
+      size_t ys = std::min<size_t>(height - y0, 256);
+      size_t stride;
+      const void* buffer = input.get_color_channel_data_at(input.opaque, x0, y0,
+                                                           xs, ys, &stride);
+      if (buffer == nullptr) {
+        failed = 1;
+        return;
+      }
+      const unsigned char* r = reinterpret_cast<const unsigned char*>(buffer);
+      uint8_t has[256] = {};
+      for (size_t y = 0; y < ys; y++, r += stride) {
+        for (size_t x = 0; x < xs; x++) has[r[x]] = 1;
+      }
+      input.release_buffer(input.opaque, buffer);
+      for (size_t v = 0; v < 256; v++) {
+        seen[g][v >> 6] |= static_cast<uint64_t>(has[v]) << (v & 63);
+      }
+    };
+    runner(
+        runner_opaque, &search,
+        +[](void* f, size_t g) { (*reinterpret_cast<decltype(&search)>(f))(g); },
+        ng);
+    if (failed) return nullptr;
+    uint64_t all[4] = {};
+    for (size_t g = 0; g < ng; g++) {
+      for (size_t i = 0; i < 4; i++) all[i] |= seen[g][i];
+    }
+    for (uint32_t v = 0; v < 256; v++) {
+      if ((all[v >> 6] >> (v & 63)) & 1) palette[pixel_hash(v)] = v;
+    }
+    searched = true;
+  }
+  for (size_t y0 = 0; y0 < height && !collided && !searched; y0 += 256) {
     size_t ys = std::min<size_t>(height - y0, 256);
     for (size_t x0 = 0; x0 < width && !collided; x0 += 256) {
       size_t xs = std::min<size_t>(width - x0, 256);
@@ -3986,7 +4064,18 @@ JxlFastLosslessFrameState* LLPrepare(JxlChunkedFrameInputSource input,
   JxlFastLosslessFrameState* frame_state = new JxlFastLosslessFrameState();
   if (!frame_state) return nullptr;
   for (size_t i = 0; i < 4; i++) {
-    frame_state->hcode[i] = PrefixCode(bitdepth, raw_counts[i], lz77_counts[i]);
+    // A code is a function of its counts alone: the channels a picture does
+    // not have (one-channel pictures: three of the four) share their counts.
+    size_t same = i;
+    for (size_t j = 0; j < i && same == i; j++) {
+      if (!memcmp(raw_counts[j], raw_counts[i], sizeof(raw_counts[i])) &&
+          !memcmp(lz77_counts[j], lz77_counts[i], sizeof(lz77_counts[i]))) {
+        same = j;
+      }
+    }
+    frame_state->hcode[i] =
+        same < i ? frame_state->hcode[same]
+                 : PrefixCode(bitdepth, raw_counts[i], lz77_counts[i]);
   }
 
   size_t num_dc_groups = num_dc_groups_x * num_dc_groups_y;
@@ -4175,24 +4264,24 @@ jxl::Status LLProcess(JxlFastLosslessFrameState* frame_state, bool is_last,
 JxlFastLosslessFrameState* JxlFastLosslessPrepareImpl(
     JxlChunkedFrameInputSource input, size_t width, size_t height,
     size_t nb_chans, size_t bitdepth, bool big_endian, int effort,
-    int oneshot) {
+    int oneshot, void* runner_opaque, FJxlParallelRunner runner) {
   assert(bitdepth > 0);
   assert(nb_chans <= 4);
   assert(nb_chans != 0);
   if (bitdepth <= 8) {
     return LLPrepare(input, width, height, UpTo8Bits(bitdepth), nb_chans,
-                     big_endian, effort, oneshot);
+                     big_endian, effort, oneshot, runner_opaque, runner);
   }
   if (bitdepth <= 13) {
     return LLPrepare(input, width, height, From9To13Bits(bitdepth), nb_chans,
-                     big_endian, effort, oneshot);
+                     big_endian, effort, oneshot, runner_opaque, runner);
   }
   if (bitdepth == 14) {
     return LLPrepare(input, width, height, Exactly14Bits(bitdepth), nb_chans,
-                     big_endian, effort, oneshot);
+                     big_endian, effort, oneshot, runner_opaque, runner);
   }
   return LLPrepare(input, width, height, MoreThan14Bits(bitdepth), nb_chans,
-                   big_endian, effort, oneshot);
+                   big_endian, effort, oneshot, runner_opaque, runner);
 }
 
 jxl::Status JxlFastLosslessProcessFrameImpl(
@@ -4337,7 +4426,7 @@ size_t JxlFastLosslessEncode(const unsigned char* rgba, size_t width,
   FJxlFrameInput input(rgba, row_stride, nb_chans, bitdepth);
   auto* frame_state = JxlFastLosslessPrepareFrame(
       input.GetInputSource(), width, height, nb_chans, bitdepth, big_endian,
-      effort, /*oneshot=*/true);
+      effort, /*oneshot=*/true, runner_opaque, runner);
   if (!frame_state) return 0;
   if (!JxlFastLosslessProcessFrame(frame_state, /*is_last=*/true, runner_opaque,
                                    runner, nullptr)) {
@@ -4368,7 +4457,7 @@ size_t JxlFastLosslessEncode(const unsigned char* rgba, size_t width,
 JxlFastLosslessFrameState* JxlFastLosslessPrepareFrame(
     JxlChunkedFrameInputSource input, size_t width, size_t height,
     size_t nb_chans, size_t bitdepth, bool big_endian, int effort,
-    int oneshot) {
+    int oneshot, void* runner_opaque, FJxlParallelRunner runner) {
 #if FJXL_ENABLE_AVX512
   if (HasCpuFeature(CpuFeature::kAVX512CD) &&
       HasCpuFeature(CpuFeature::kVBMI) &&
@@ -4376,18 +4465,21 @@ JxlFastLosslessFrameState* JxlFastLosslessPrepareFrame(
       HasCpuFeature(CpuFeature::kAVX512F) &&
       HasCpuFeature(CpuFeature::kAVX512VL)) {
     return AVX512::JxlFastLosslessPrepareImpl(
-        input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot);
+        input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot,
+        runner_opaque, runner);
   }
 #endif
 #if FJXL_ENABLE_AVX2
   if (HasCpuFeature(CpuFeature::kAVX2)) {
     return AVX2::JxlFastLosslessPrepareImpl(
-        input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot);
+        input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot,
+        runner_opaque, runner);
   }
 #endif
 
   return default_implementation::JxlFastLosslessPrepareImpl(
-      input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot);
+      input, width, height, nb_chans, bitdepth, big_endian, effort, oneshot,
+      runner_opaque, runner);
 }
 
 bool JxlFastLosslessProcessFrame(

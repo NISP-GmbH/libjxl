@@ -2682,7 +2682,11 @@ JxlEncoderStatus JxlEncoderAddImageFrameInternal(
     auto* frame_state = JxlFastLosslessPrepareFrame(
         frame_data.GetInputSource(), xsize, ysize, num_channels,
         frame_settings->enc->metadata.m.bit_depth.bits_per_sample, big_endian,
-        /*effort=*/2, oneshot);
+        /*effort=*/2, oneshot, &ticket, &FastLosslessRunnerAdapter);
+    if (frame_state && ticket.has_error) {
+      JxlFastLosslessFreeFrameState(frame_state);
+      frame_state = nullptr;
+    }
     if (!frame_state) {
       return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_GENERIC,
                            "Internal: JxlFastLosslessPrepareFrame failed");
