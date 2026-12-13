@@ -53,6 +53,15 @@
 #define FJXL_ENABLE_NEON 1
 #endif  // !defined(FJXL_ENABLE_NEON)
 
+#elif FJXL_ARCH_IS_X86_64 && defined(_MSC_VER) && !defined(__clang__)  // ARCH
+// MSVC: its intrinsics need no target attribute, so the AVX2 coder builds as
+// under GCC and clang, and an AVX2 CPU codes the same bytes with either.
+// (AVX-512 not enabled here: not run under MSVC yet.)
+#include <immintrin.h>
+#if !defined(FJXL_ENABLE_AVX2)
+#define FJXL_ENABLE_AVX2 1
+#endif  // !defined(FJXL_ENABLE_AVX2)
+
 #elif FJXL_ARCH_IS_X86_64 && !defined(_MSC_VER)  // ARCH
 #include <immintrin.h>
 
@@ -220,7 +229,16 @@ FJXL_INLINE uint32_t FloorLog2(uint32_t v) {
 }
 FJXL_INLINE uint32_t CtzNonZero(uint64_t v) {
   unsigned long index;
-  _BitScanForward(&index, v);
+#if defined(_M_X64) || defined(_M_ARM64)
+  _BitScanForward64(&index, v);
+#else
+  // _BitScanForward reads 32 bits: a mask whose low half is zero (every lane
+  // of a 16-bit vector equal) needs the high half.
+  if (!_BitScanForward(&index, static_cast<uint32_t>(v))) {
+    _BitScanForward(&index, static_cast<uint32_t>(v >> 32));
+    index += 32;
+  }
+#endif
   return index;
 }
 #else
